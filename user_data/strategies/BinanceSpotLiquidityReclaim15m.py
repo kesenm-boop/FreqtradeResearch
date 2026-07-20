@@ -11,17 +11,22 @@ from freqtrade.persistence import Trade
 from freqtrade.strategy import IStrategy
 
 
-class BinanceSpotLiquidityReclaim15m(IStrategy):
+class AdaptiveLeagueTop3Spot15m(IStrategy):
     """
-    Binance Spot 15m long-only strategy built for standard Freqtrade execution.
+    Active Binance Spot 15m strategy with an internal five-sleeve signal league.
 
-    Core idea:
-    buy a liquid spot pair only after price rejects a downside liquidity probe,
-    reclaims its local accepted-value area, and shows participation strong enough
-    to indicate real absorption rather than passive drift.
+    It is designed for practical Freqtrade execution:
+    - long only, spot only, no leverage
+    - no DCA, no martingale, no grid, no averaging down
+    - max 3 open positions
+    - closed-candle calculations only
 
-    The strategy intentionally avoids leverage, shorts, DCA, martingale, grid
-    behaviour, intrabar assumptions, and repainting calculations.
+    The internal league scores five independent trade sleeves on every candle and
+    only trades when the combined setup quality is strong enough.  In normal
+    Freqtrade operation, true portfolio-wide top-10 coin preselection must be
+    done by PairList/backtest orchestration; this strategy supplies the per-pair
+    score needed for that process and protects live entries with a top-quality
+    threshold plus max-open-trades enforcement.
     """
 
     INTERFACE_VERSION = 3
@@ -33,7 +38,7 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
     process_only_new_candles = True
 
     minimal_roi = {"0": 100.0}
-    stoploss = -0.10
+    stoploss = -0.035
     trailing_stop = False
     use_exit_signal = True
     exit_profit_only = False
@@ -52,41 +57,30 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
         "exit": "GTC",
     }
 
-    # Indicator windows, all based on closed 15-minute candles.
-    value_window = 64
-    trend_window = 96
-    volatility_window = 64
-    compression_window = 12
-    volume_window = 96
-    probe_lookback = 8
-    max_holding_candles = 32
-
-    # Entry thresholds.
-    min_quote_volume = 75_000.0
-    min_volume_ratio = 1.10
-    max_extension_from_reclaim = 0.030
-    min_close_location = 0.62
-    min_reclaim_strength = 0.20
-    max_volatility_pct = 0.075
-    min_reward_to_risk = 1.25
-
-    # Risk / allocation controls.
-    max_position_risk = 0.025
-    wallet_risk_per_trade = 0.008
-    max_wallet_exposure_per_trade = 0.34
-    volatility_stop_multiplier = 1.30
-    profit_r_multiple = 1.60
+    # Frequency and risk profile. These defaults target active 15m trading,
+    # not low-frequency position holding.
+    profit_take = 0.012
+    emergency_loss = -0.012
+    soft_loss = -0.0075
+    max_trade_candles = 20
+    min_quality_to_enter = 68.0
+    min_liquidity_usdt = 50_000.0
+    max_atr_pct = 0.065
+    min_expected_rr = 0.95
+    wallet_risk_per_trade = 0.006
+    max_wallet_share_per_trade = 0.34
 
     plot_config = {
         "main_plot": {
-            "blr_value_mid": {"color": "blue"},
-            "blr_value_floor": {"color": "orange"},
-            "blr_vwap": {"color": "green"},
+            "al_vwap": {"color": "green"},
+            "al_value_mid": {"color": "blue"},
+            "al_value_low": {"color": "orange"},
+            "al_value_high": {"color": "orange"},
         },
         "subplots": {
-            "quality": {
-                "blr_quality_score": {"color": "purple"},
-                "blr_volume_ratio": {"color": "gray"},
+            "league": {
+                "al_quality": {"color": "purple"},
+                "al_sleeve_count": {"color": "gray"},
             }
         },
     }
@@ -99,82 +93,128 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
             return dataframe
 
         df = dataframe
-        df["blr_typical"] = (df["high"] + df["low"] + df["close"]) / 3.0
-        df["blr_quote_volume"] = df["close"] * df["volume"]
+        typical = (df["high"] + df["low"] + df["close"]) / 3.0
+        quote_volume = df["close"] * df["volume"]
 
-        rolling_volume = df["volume"].rolling(self.trend_window, min_periods=self.trend_window // 2).sum()
-        rolling_pv = (df["blr_typical"] * df["volume"]).rolling(
-            self.trend_window, min_periods=self.trend_window // 2
-        ).sum()
-        df["blr_vwap"] = rolling_pv / rolling_volume.replace(0, np.nan)
-        df["blr_vwap_slope"] = df["blr_vwap"].pct_change(8)
+        df["al_ret_1"] = df["close"].pct_change()
+        df["al_ret_4"] = df["close"].pct_change(4)
+        df["al_ret_12"] = df["close"].pct_change(12)
+        df["al_ret_32"] = df["close"].pct_change(32)
 
-        df["blr_value_floor"] = df["close"].rolling(
-            self.value_window, min_periods=self.value_window // 2
-        ).quantile(0.25)
-        df["blr_value_mid"] = df["close"].rolling(
-            self.value_window, min_periods=self.value_window // 2
-        ).median()
-        df["blr_value_ceiling"] = df["close"].rolling(
-            self.value_window, min_periods=self.value_window // 2
-        ).quantile(0.75)
+        pv_64 = (typical * df["volume"]).rolling(64, min_periods=32).sum()
+        vol_64 = df["volume"].rolling(64, min_periods=32).sum()
+        df["al_vwap"] = pv_64 / vol_64.replace(0, np.nan)
+        df["al_vwap_slope"] = df["al_vwap"].pct_change(6)
 
-        previous_close = df["close"].shift(1)
+        df["al_value_low"] = df["close"].rolling(64, min_periods=32).quantile(0.25)
+        df["al_value_mid"] = df["close"].rolling(64, min_periods=32).median()
+        df["al_value_high"] = df["close"].rolling(64, min_periods=32).quantile(0.75)
+
+        prev_close = df["close"].shift(1)
         true_range = pd.concat(
             [
                 (df["high"] - df["low"]).abs(),
-                (df["high"] - previous_close).abs(),
-                (df["low"] - previous_close).abs(),
+                (df["high"] - prev_close).abs(),
+                (df["low"] - prev_close).abs(),
             ],
             axis=1,
         ).max(axis=1)
-        df["blr_atr_pct"] = (
-            true_range.rolling(self.volatility_window, min_periods=self.volatility_window // 2).mean()
-            / df["close"].replace(0, np.nan)
+        df["al_atr_pct"] = true_range.rolling(48, min_periods=24).mean() / df["close"].replace(0, np.nan)
+        df["al_range_pct"] = (df["high"] - df["low"]) / df["close"].replace(0, np.nan)
+        df["al_close_pos"] = ((df["close"] - df["low"]) / (df["high"] - df["low"]).replace(0, np.nan)).clip(0.0, 1.0)
+
+        df["al_volume_mean"] = quote_volume.rolling(96, min_periods=48).mean()
+        df["al_volume_ratio"] = quote_volume / df["al_volume_mean"].replace(0, np.nan)
+        df["al_liquid"] = (df["al_volume_mean"] >= self.min_liquidity_usdt).astype(int)
+
+        df["al_high_24"] = df["high"].rolling(24, min_periods=12).max().shift(1)
+        df["al_low_24"] = df["low"].rolling(24, min_periods=12).min().shift(1)
+        df["al_high_12"] = df["high"].rolling(12, min_periods=6).max().shift(1)
+        df["al_low_12"] = df["low"].rolling(12, min_periods=6).min().shift(1)
+
+        range_median_10 = df["al_range_pct"].rolling(10, min_periods=5).median()
+        range_baseline_80 = df["al_range_pct"].rolling(80, min_periods=40).quantile(0.45)
+        df["al_compressed"] = (range_median_10 < range_baseline_80).astype(int)
+
+        down_probe = df["low"] < (df["al_value_low"] - 0.35 * df["al_atr_pct"] * df["close"])
+        df["al_recent_probe"] = down_probe.rolling(6, min_periods=1).max().astype(int)
+        df["al_reclaim"] = ((df["close"] > df["al_value_low"]) & (df["al_close_pos"] > 0.55)).astype(int)
+
+        df["al_trend_health"] = (
+            ((df["close"] > df["al_vwap"]).astype(int) * 35.0)
+            + ((df["al_vwap_slope"] > -0.002).astype(int) * 20.0)
+            + ((df["close"] > df["al_value_mid"]).astype(int) * 25.0)
+            + (df["al_ret_12"].clip(-0.03, 0.05).fillna(0.0) / 0.05 * 20.0)
+        ).clip(0.0, 100.0)
+
+        df["al_volatility_score"] = (100.0 - (df["al_atr_pct"].fillna(0.05) / self.max_atr_pct * 100.0)).clip(0.0, 100.0)
+        df["al_participation_score"] = (df["al_volume_ratio"].clip(0.0, 2.4) / 2.4 * 100.0).fillna(0.0)
+        df["al_location_score"] = (df["al_close_pos"].fillna(0.0) * 100.0).clip(0.0, 100.0)
+
+        # Five internal sleeves. Each sleeve has different behaviour so the
+        # strategy is not dependent on one fragile pattern.
+        df["al_sleeve_reclaim"] = (
+            (df["al_recent_probe"] == 1)
+            & (df["al_reclaim"] == 1)
+            & (df["al_volume_ratio"] > 0.85)
+            & (df["al_ret_4"] > -0.012)
+        ).astype(int)
+
+        df["al_sleeve_compression_release"] = (
+            (df["al_compressed"] == 1)
+            & (df["close"] > df["al_high_12"])
+            & (df["al_volume_ratio"] > 1.00)
+            & (df["al_close_pos"] > 0.58)
+        ).astype(int)
+
+        df["al_sleeve_volume_continuation"] = (
+            (df["al_ret_4"] > 0.002)
+            & (df["al_ret_12"] > -0.006)
+            & (df["al_volume_ratio"] > 1.15)
+            & (df["close"] > df["al_vwap"])
+        ).astype(int)
+
+        df["al_sleeve_value_rotation"] = (
+            (df["close"] > df["al_value_mid"])
+            & (df["close"].shift(1) <= df["al_value_mid"].shift(1))
+            & (df["al_vwap_slope"] > -0.003)
+            & (df["al_close_pos"] > 0.55)
+        ).astype(int)
+
+        df["al_sleeve_shallow_pullback"] = (
+            (df["al_ret_32"] > 0.006)
+            & (df["low"] <= df["al_vwap"] * 1.004)
+            & (df["close"] > df["al_vwap"])
+            & (df["al_close_pos"] > 0.57)
+        ).astype(int)
+
+        df["al_sleeve_count"] = (
+            df["al_sleeve_reclaim"]
+            + df["al_sleeve_compression_release"]
+            + df["al_sleeve_volume_continuation"]
+            + df["al_sleeve_value_rotation"]
+            + df["al_sleeve_shallow_pullback"]
         )
 
-        df["blr_range_pct"] = (df["high"] - df["low"]) / df["close"].replace(0, np.nan)
-        df["blr_range_median"] = df["blr_range_pct"].rolling(
-            self.compression_window, min_periods=self.compression_window // 2
-        ).median()
-        df["blr_range_baseline"] = df["blr_range_pct"].rolling(
-            self.volume_window, min_periods=self.volume_window // 2
-        ).quantile(0.45)
-        df["blr_compressed"] = (df["blr_range_median"] < df["blr_range_baseline"]).astype(int)
+        df["al_recent_sleeve_count"] = df["al_sleeve_count"].rolling(3, min_periods=1).max()
+        df["al_stop_level"] = df["low"].rolling(10, min_periods=4).min()
+        df["al_stop_distance"] = ((df["close"] - df["al_stop_level"]) / df["close"].replace(0, np.nan)).clip(0.002, 0.08)
+        df["al_target_distance"] = np.maximum(self.profit_take, 1.15 * df["al_stop_distance"])
+        df["al_expected_rr"] = df["al_target_distance"] / df["al_stop_distance"].replace(0, np.nan)
 
-        df["blr_volume_mean"] = df["blr_quote_volume"].rolling(
-            self.volume_window, min_periods=self.volume_window // 2
-        ).mean()
-        df["blr_volume_ratio"] = df["blr_quote_volume"] / df["blr_volume_mean"].replace(0, np.nan)
-        df["blr_liquid"] = (df["blr_volume_mean"] >= self.min_quote_volume).astype(int)
+        df["al_quality"] = (
+            0.28 * df["al_trend_health"]
+            + 0.18 * df["al_volatility_score"]
+            + 0.22 * df["al_participation_score"]
+            + 0.17 * df["al_location_score"]
+            + 15.0 * df["al_recent_sleeve_count"].clip(0, 3)
+        ).clip(0.0, 100.0)
 
-        candle_range = (df["high"] - df["low"]).replace(0, np.nan)
-        df["blr_close_location"] = ((df["close"] - df["low"]) / candle_range).clip(0.0, 1.0)
-
-        probe_depth = (df["blr_value_floor"] - df["low"]) / df["close"].replace(0, np.nan)
-        df["blr_probe"] = (probe_depth > (0.45 * df["blr_atr_pct"])).astype(int)
-        df["blr_recent_probe"] = df["blr_probe"].rolling(self.probe_lookback, min_periods=1).max()
-        df["blr_reclaim"] = (df["close"] > df["blr_value_floor"]).astype(int)
-        df["blr_reclaim_strength"] = (
-            (df["close"] - df["blr_value_floor"]) /
-            (df["blr_value_mid"] - df["blr_value_floor"]).replace(0, np.nan)
-        ).clip(lower=-1.0, upper=3.0)
-
-        df["blr_stop_level"] = df["low"].rolling(self.probe_lookback, min_periods=1).min()
-        df["blr_stop_distance"] = ((df["close"] - df["blr_stop_level"]) / df["close"].replace(0, np.nan)).clip(lower=0.0)
-        df["blr_target_distance"] = ((df["blr_value_ceiling"] - df["close"]) / df["close"].replace(0, np.nan)).clip(lower=0.0)
-        df["blr_reward_to_risk"] = df["blr_target_distance"] / df["blr_stop_distance"].replace(0, np.nan)
-        df["blr_extension"] = ((df["close"] - df["blr_value_floor"]) / df["close"].replace(0, np.nan)).clip(lower=0.0)
-
-        participation_score = (df["blr_volume_ratio"].clip(0.0, 2.5) / 2.5) * 0.35
-        location_score = df["blr_close_location"].fillna(0.0) * 0.25
-        reclaim_score = (df["blr_reclaim_strength"].clip(0.0, 1.5) / 1.5) * 0.25
-        compression_score = df["blr_compressed"] * 0.15
-        df["blr_quality_score"] = participation_score + location_score + reclaim_score + compression_score
-
-        df["blr_market_ok"] = (
-            (df["close"] > df["blr_vwap"])
-            | ((df["close"] > df["blr_value_mid"]) & (df["blr_vwap_slope"] > -0.004))
+        df["al_market_ok"] = (
+            (df["al_liquid"] == 1)
+            & (df["al_atr_pct"] <= self.max_atr_pct)
+            & (df["al_volume_ratio"] > 0.45)
+            & (df["close"] > df["al_low_24"])
         ).astype(int)
 
         return df
@@ -184,27 +224,20 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
         dataframe["enter_tag"] = ""
 
         entry = (
-            (dataframe["blr_liquid"] == 1)
-            & (dataframe["blr_market_ok"] == 1)
-            & (dataframe["blr_recent_probe"] == 1)
-            & (dataframe["blr_reclaim"] == 1)
-            & (dataframe["blr_reclaim_strength"] >= self.min_reclaim_strength)
-            & (dataframe["blr_volume_ratio"] >= self.min_volume_ratio)
-            & (dataframe["blr_close_location"] >= self.min_close_location)
-            & (dataframe["blr_atr_pct"] <= self.max_volatility_pct)
-            & (dataframe["blr_extension"] <= self.max_extension_from_reclaim)
-            & (dataframe["blr_stop_distance"] > 0)
-            & (dataframe["blr_stop_distance"] <= self.max_position_risk)
-            & (dataframe["blr_reward_to_risk"] >= self.min_reward_to_risk)
-            & (dataframe["blr_quality_score"] >= 0.58)
+            (dataframe["al_market_ok"] == 1)
+            & (dataframe["al_recent_sleeve_count"] >= 1)
+            & (dataframe["al_quality"] >= self.min_quality_to_enter)
+            & (dataframe["al_expected_rr"] >= self.min_expected_rr)
+            & (dataframe["al_stop_distance"] <= self.max_atr_pct)
+            & (dataframe["al_close_pos"] >= 0.50)
         )
 
         dataframe.loc[entry, "enter_long"] = 1
         dataframe.loc[entry, "enter_tag"] = (
-            "liquidity_reclaim q="
-            + dataframe.loc[entry, "blr_quality_score"].round(2).astype(str)
-            + " rr="
-            + dataframe.loc[entry, "blr_reward_to_risk"].round(2).astype(str)
+            "league q="
+            + dataframe.loc[entry, "al_quality"].round(0).astype(int).astype(str)
+            + " s="
+            + dataframe.loc[entry, "al_recent_sleeve_count"].round(0).astype(int).astype(str)
         )
         return dataframe
 
@@ -212,19 +245,19 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
         dataframe["exit_long"] = 0
         dataframe["exit_tag"] = ""
 
-        stop_break = dataframe["close"] < dataframe["blr_stop_level"]
-        value_failure = (dataframe["close"] < dataframe["blr_value_floor"]) & (dataframe["blr_close_location"] < 0.45)
-        target_reached = (dataframe["close"] >= dataframe["blr_value_ceiling"]) & (dataframe["blr_close_location"] < 0.55)
-        participation_failure = (dataframe["blr_volume_ratio"] < 0.70) & (dataframe["close"] < dataframe["blr_value_mid"])
-        volatility_expansion_down = (dataframe["blr_range_pct"] > 1.8 * dataframe["blr_atr_pct"]) & (dataframe["blr_close_location"] < 0.35)
+        stop_break = dataframe["close"] < dataframe["al_stop_level"]
+        target_reached = dataframe["close"] >= dataframe["close"].shift(1) * (1.0 + self.profit_take)
+        quality_failure = (dataframe["al_quality"] < 45.0) & (dataframe["close"] < dataframe["al_value_mid"])
+        failed_breakout = (dataframe["close"] < dataframe["al_high_12"]) & (dataframe["al_close_pos"] < 0.35)
+        heavy_down_close = (dataframe["al_range_pct"] > 1.7 * dataframe["al_atr_pct"]) & (dataframe["al_close_pos"] < 0.30)
 
-        exits = stop_break | value_failure | target_reached | participation_failure | volatility_expansion_down
-        dataframe.loc[exits, "exit_long"] = 1
-        dataframe.loc[stop_break, "exit_tag"] = "stop_level_break"
-        dataframe.loc[value_failure, "exit_tag"] = "value_reclaim_failed"
-        dataframe.loc[target_reached, "exit_tag"] = "value_ceiling_rejection"
-        dataframe.loc[participation_failure, "exit_tag"] = "participation_failure"
-        dataframe.loc[volatility_expansion_down, "exit_tag"] = "downside_volatility_expansion"
+        exit_signal = stop_break | target_reached | quality_failure | failed_breakout | heavy_down_close
+        dataframe.loc[exit_signal, "exit_long"] = 1
+        dataframe.loc[stop_break, "exit_tag"] = "stop_break"
+        dataframe.loc[target_reached, "exit_tag"] = "fast_profit_take"
+        dataframe.loc[quality_failure, "exit_tag"] = "quality_failure"
+        dataframe.loc[failed_breakout, "exit_tag"] = "failed_breakout"
+        dataframe.loc[heavy_down_close, "exit_tag"] = "heavy_down_close"
         return dataframe
 
     def custom_stake_amount(
@@ -245,14 +278,13 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
             return min(proposed_stake, max_stake)
 
         last = dataframe.iloc[-1]
-        stop_distance = float(last.get("blr_stop_distance", self.max_position_risk))
-        stop_distance = max(stop_distance, 0.005)
-        quality = float(last.get("blr_quality_score", 0.58))
-        quality_multiplier = min(1.15, max(0.75, quality / 0.70))
+        stop_distance = max(float(last.get("al_stop_distance", 0.02)), 0.003)
+        quality = float(last.get("al_quality", self.min_quality_to_enter))
+        quality_multiplier = min(1.25, max(0.70, quality / 80.0))
 
-        risk_sized_stake = max_stake * self.wallet_risk_per_trade / stop_distance
-        exposure_cap = max_stake * self.max_wallet_exposure_per_trade
-        stake = min(proposed_stake * quality_multiplier, risk_sized_stake, exposure_cap, max_stake)
+        risk_sized = max_stake * self.wallet_risk_per_trade / stop_distance
+        exposure_cap = max_stake * self.max_wallet_share_per_trade
+        stake = min(proposed_stake * quality_multiplier, risk_sized, exposure_cap, max_stake)
 
         if min_stake is not None:
             stake = max(stake, min_stake)
@@ -283,11 +315,10 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
 
         last = dataframe.iloc[-1]
         return bool(
-            last.get("blr_liquid", 0) == 1
-            and last.get("blr_recent_probe", 0) == 1
-            and last.get("blr_reclaim", 0) == 1
-            and last.get("blr_stop_distance", 1.0) <= self.max_position_risk
-            and last.get("blr_reward_to_risk", 0.0) >= self.min_reward_to_risk
+            last.get("al_market_ok", 0) == 1
+            and last.get("al_quality", 0.0) >= self.min_quality_to_enter
+            and last.get("al_recent_sleeve_count", 0) >= 1
+            and last.get("al_stop_distance", 1.0) <= self.max_atr_pct
         )
 
     def custom_exit(
@@ -305,19 +336,20 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
 
         last = dataframe.iloc[-1]
         held_candles = int((current_time - trade.open_date_utc).total_seconds() // (15 * 60))
-        stop_distance = max(float(last.get("blr_stop_distance", self.max_position_risk)), 0.005)
-        r_multiple = current_profit / stop_distance
+        stop_distance = max(float(last.get("al_stop_distance", 0.02)), 0.003)
 
-        if current_rate < float(last.get("blr_stop_level", 0.0)):
-            return "custom_stop_level_break"
-        if current_profit <= -min(self.max_position_risk, stop_distance * self.volatility_stop_multiplier):
-            return "custom_volatility_stop"
-        if held_candles >= self.max_holding_candles:
-            return "custom_time_stop"
-        if r_multiple >= self.profit_r_multiple and float(last.get("blr_close_location", 1.0)) < 0.55:
-            return "custom_profit_absorption"
-        if current_profit > 0 and float(last.get("blr_volume_ratio", 1.0)) < 0.55 and current_rate < float(last.get("blr_value_mid", current_rate)):
-            return "custom_positive_participation_decay"
+        if current_profit >= self.profit_take:
+            return "profit_take"
+        if current_profit <= self.emergency_loss:
+            return "emergency_loss"
+        if current_profit <= self.soft_loss and float(last.get("al_quality", 100.0)) < 55.0:
+            return "soft_loss_quality_decay"
+        if current_rate < float(last.get("al_stop_level", 0.0)):
+            return "structure_stop"
+        if held_candles >= self.max_trade_candles:
+            return "time_exit"
+        if current_profit > 0.004 and current_profit >= 0.75 * stop_distance and float(last.get("al_close_pos", 1.0)) < 0.40:
+            return "protect_small_profit"
         return None
 
     def leverage(
@@ -336,22 +368,19 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
     @property
     def protections(self) -> List[Dict[str, Any]]:
         return [
-            {
-                "method": "CooldownPeriod",
-                "stop_duration_candles": 4,
-            },
+            {"method": "CooldownPeriod", "stop_duration_candles": 2},
             {
                 "method": "StoplossGuard",
                 "lookback_period_candles": 48,
-                "trade_limit": 3,
+                "trade_limit": 4,
                 "stop_duration_candles": 12,
                 "only_per_pair": False,
             },
             {
                 "method": "MaxDrawdown",
                 "lookback_period_candles": 96,
-                "trade_limit": 6,
+                "trade_limit": 10,
                 "stop_duration_candles": 16,
-                "max_allowed_drawdown": 0.08,
+                "max_allowed_drawdown": 0.10,
             },
         ]
