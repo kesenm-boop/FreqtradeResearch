@@ -236,7 +236,7 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
         trend_ok = (
             (dataframe["ema_fast"] > dataframe["ema_slow"])
             & (dataframe["close"] > dataframe["ema_fast"])
-            & (dataframe["1h_bullish"] == 1)
+            & (dataframe["1h_bullish_1h"] == 1)
         )
 
         # Trend Strength: reject sideways/choppy conditions.
