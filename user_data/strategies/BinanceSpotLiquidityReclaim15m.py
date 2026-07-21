@@ -46,7 +46,7 @@ from freqtrade.strategy import (
 )
 
 
-class TrendMomentumSpotStrategy(IStrategy):
+class BinanceSpotLiquidityReclaim15m(IStrategy):
     """
     Long-only trend-following strategy for Binance Spot, 15m timeframe.
     Minimal-indicator, minimal-hyperopt design (see module docstring).
