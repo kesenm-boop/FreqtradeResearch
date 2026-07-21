@@ -103,8 +103,8 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
     ADX_PERIOD = 14
     ATR_PERIOD = 14
     OBV_SLOPE_WINDOW = 5          # candles used to judge OBV direction
-    PUMP_ATR_MULTIPLIER = 3.0     # candle range beyond 3x ATR = reject (pump/parabolic)
-    MAX_EXTENSION_ABOVE_EMA = 0.06  # 6% above EMA50 = "too extended, don't chase"
+    PUMP_ATR_MULTIPLIER = 2.5     # candle range beyond 3x ATR = reject (pump/parabolic)
+    MAX_EXTENSION_ABOVE_EMA = 0.04  # 4% above EMA50 = "too extended, don't chase"
 
     # Staged trailing profit lock-in thresholds (profit ratio -> lock fraction)
     TRAIL_TRIGGER_1 = 0.015
@@ -116,7 +116,7 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
     # ------------------------------------------------------------------
     # adx_threshold: the one knob that meaningfully differs by asset/regime
     # (how strong must a trend be before we trust it). Directly alpha-relevant.
-    adx_threshold = IntParameter(18, 32, default=23, space="buy", optimize=True)
+    adx_threshold = IntParameter(18, 32, default=26, space="buy", optimize=True)
 
     # atr_stop_multiplier: directly controls the drawdown/profit-factor
     # trade-off, which is the #1 stated priority of this strategy. This is
@@ -143,7 +143,7 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
                 # persistently bad regime for one specific coin.
                 "method": "StoplossGuard",
                 "lookback_period_candles": 96,   # 24h on 15m candles
-                "trade_limit": 3,
+                "trade_limit": 2,
                 "stop_duration_candles": 24,
                 "only_per_pair": True,
             },
@@ -244,7 +244,7 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
 
         # Momentum: trend must be accelerating, not just present.
         momentum_ok = (
-            (dataframe["macdhist"] > 0)
+            (dataframe["macdhist"] > 0.02)
             & (dataframe["macdhist"] > dataframe["macdhist_prev"])
         )
 
@@ -278,7 +278,7 @@ class BinanceSpotLiquidityReclaim15m(IStrategy):
         structure_break = dataframe["ema_fast"] < dataframe["ema_slow"]
 
         # Independent confirmation #1: trend has lost strength.
-        strength_collapse = dataframe["adx"] < (self.adx_threshold.value * 0.7)
+        strength_collapse = dataframe["adx"] < (self.adx_threshold.value * 0.8)
 
         # Independent confirmation #2: momentum is fading while price is weak.
         momentum_failure = dataframe["macdhist"] < dataframe["macdhist_prev"]
