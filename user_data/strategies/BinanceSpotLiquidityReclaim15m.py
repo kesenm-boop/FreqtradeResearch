@@ -1,49 +1,87 @@
-from __future__ import annotations
+# pragma pylint: disable=missing-docstring, invalid-name
+"""
+TrendMomentumSpotStrategy (Simplified v2)
+==========================================
+Binance SPOT, long-only, 15m timeframe, Freqtrade Interface V3.
+
+SIMPLIFICATION PASS NOTES
+--------------------------
+Compared to the previous version, this strategy removes Supertrend, RSI, and
+CMF because each measured information that substantially overlapped with an
+indicator already present (see conversation write-up for the full redundancy
+analysis). Hyperopt surface reduced from ~15 parameters to 2. Every remaining
+indicator has a distinct, non-overlapping job. This is a deliberate trade of
+"more" for "more robust and less overfittable" — consistent with the stated
+priority order: drawdown > profit factor > stability > robustness > simplicity.
+
+MODULES (single responsibility each)
+-------------------------------------
+1. Trend Detection   : EMA50/EMA200 (15m) + EMA200 (1h, informative)
+2. Trend Strength     : ADX (chop/sideways rejection)
+3. Momentum            : MACD histogram (rising, positive)
+4. Volume               : OBV slope (accumulation confirmation)
+5. Volatility/Pump Guard: ATR (dual use: stoploss sizing + pump-candle rejection)
+6. Extension Guard      : distance of close above EMA50 (anti blow-off-top)
+7. Risk Management      : ATR-based initial stop + fixed-stage trailing lock-in
+8. Trade Protection     : CooldownPeriod, StoplossGuard, MaxDrawdown
+
+NO AI / ML / FreqAI / Grid / DCA / Martingale / Futures / Shorts / Leverage.
+ZERO LOOKAHEAD: every indicator and every custom callback reads only data
+from CLOSED candles (see "Lookahead safety" comments at each site below).
+"""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Optional
 
 import numpy as np
-import pandas as pd
+import talib.abstract as ta
 from pandas import DataFrame
 
 from freqtrade.persistence import Trade
-from freqtrade.strategy import IStrategy
+from freqtrade.strategy import (
+    IStrategy,
+    IntParameter,
+    DecimalParameter,
+    merge_informative_pair,
+)
 
 
-class AdaptiveLeagueTop3Spot15m(IStrategy):
+class TrendMomentumSpotStrategy(IStrategy):
     """
-    Active Binance Spot 15m strategy with an internal five-sleeve signal league.
-
-    It is designed for practical Freqtrade execution:
-    - long only, spot only, no leverage
-    - no DCA, no martingale, no grid, no averaging down
-    - max 3 open positions
-    - closed-candle calculations only
-
-    The internal league scores five independent trade sleeves on every candle and
-    only trades when the combined setup quality is strong enough.  In normal
-    Freqtrade operation, true portfolio-wide top-10 coin preselection must be
-    done by PairList/backtest orchestration; this strategy supplies the per-pair
-    score needed for that process and protects live entries with a top-quality
-    threshold plus max-open-trades enforcement.
+    Long-only trend-following strategy for Binance Spot, 15m timeframe.
+    Minimal-indicator, minimal-hyperopt design (see module docstring).
     """
 
     INTERFACE_VERSION = 3
 
+    # ------------------------------------------------------------------
+    # General strategy settings (Interface V3 requirements)
+    # ------------------------------------------------------------------
     timeframe = "15m"
     can_short = False
-    max_open_trades = 3
-    startup_candle_count = 240
-    process_only_new_candles = True
+    trading_mode = "spot"
 
-    minimal_roi = {"0": 100.0}
-    stoploss = -0.035
-    trailing_stop = False
+    process_only_new_candles = True   # never process an in-progress candle twice
     use_exit_signal = True
     exit_profit_only = False
     ignore_roi_if_entry_signal = False
-    position_adjustment_enable = False
+
+    # Must cover the longest lookback used anywhere (EMA200 + informative merge warmup)
+    startup_candle_count: int = 220
+
+    # Static fallback ROI — a safety net only. Real exits are signal/trailing driven.
+    # Kept intentionally simple (2 stages) rather than heavily tiered.
+    minimal_roi = {
+        "0": 0.12,
+        "240": 0.04,
+    }
+
+    # Initial hard stoploss ceiling; custom_stoploss() below refines this dynamically
+    # per-trade using ATR. This value is only ever hit if ATR data is unavailable.
+    stoploss = -0.10
+
+    # We manage trailing ourselves via custom_stoploss for full, transparent control.
+    trailing_stop = False
 
     order_types = {
         "entry": "limit",
@@ -52,275 +90,251 @@ class AdaptiveLeagueTop3Spot15m(IStrategy):
         "stoploss_on_exchange": False,
     }
 
-    order_time_in_force = {
-        "entry": "GTC",
-        "exit": "GTC",
-    }
+    # ------------------------------------------------------------------
+    # FIXED CONSTANTS (deliberately NOT hyperopted)
+    # ------------------------------------------------------------------
+    # Rationale: these are either (a) canonical, widely-used values whose
+    # robustness comes precisely from NOT being curve-fit (EMA periods, MACD
+    # periods), or (b) safety-guard thresholds where a "reasonable, sane"
+    # constant is preferable to letting hyperopt drag them to an overfit
+    # extreme (pump/extension guards, trailing stages).
+    EMA_FAST_PERIOD = 50
+    EMA_SLOW_PERIOD = 200
+    ADX_PERIOD = 14
+    ATR_PERIOD = 14
+    OBV_SLOPE_WINDOW = 5          # candles used to judge OBV direction
+    PUMP_ATR_MULTIPLIER = 3.0     # candle range beyond 3x ATR = reject (pump/parabolic)
+    MAX_EXTENSION_ABOVE_EMA = 0.06  # 6% above EMA50 = "too extended, don't chase"
 
-    # Frequency and risk profile. These defaults target active 15m trading,
-    # not low-frequency position holding.
-    profit_take = 0.012
-    emergency_loss = -0.012
-    soft_loss = -0.0075
-    max_trade_candles = 20
-    min_quality_to_enter = 68.0
-    min_liquidity_usdt = 50_000.0
-    max_atr_pct = 0.065
-    min_expected_rr = 0.95
-    wallet_risk_per_trade = 0.006
-    max_wallet_share_per_trade = 0.34
+    # Staged trailing profit lock-in thresholds (profit ratio -> lock fraction)
+    TRAIL_TRIGGER_1 = 0.015
+    TRAIL_TRIGGER_2 = 0.04
+    TRAIL_TRIGGER_3 = 0.08
 
-    plot_config = {
-        "main_plot": {
-            "al_vwap": {"color": "green"},
-            "al_value_mid": {"color": "blue"},
-            "al_value_low": {"color": "orange"},
-            "al_value_high": {"color": "orange"},
-        },
-        "subplots": {
-            "league": {
-                "al_quality": {"color": "purple"},
-                "al_sleeve_count": {"color": "gray"},
-            }
-        },
-    }
+    # ------------------------------------------------------------------
+    # HYPEROPT PARAMETERS — minimum necessary set (2 total)
+    # ------------------------------------------------------------------
+    # adx_threshold: the one knob that meaningfully differs by asset/regime
+    # (how strong must a trend be before we trust it). Directly alpha-relevant.
+    adx_threshold = IntParameter(18, 32, default=23, space="buy", optimize=True)
 
-    def informative_pairs(self) -> List[tuple[str, str]]:
-        return []
+    # atr_stop_multiplier: directly controls the drawdown/profit-factor
+    # trade-off, which is the #1 stated priority of this strategy. This is
+    # the single highest-leverage risk parameter, so it earns its hyperopt slot.
+    atr_stop_multiplier = DecimalParameter(1.5, 4.0, default=2.5, decimals=1, space="sell", optimize=True)
 
+    informative_timeframe = "1h"
+
+    # ------------------------------------------------------------------
+    # MODULE 8: Trade Protection (account-level safety net)
+    # ------------------------------------------------------------------
+    @property
+    def protections(self):
+        return [
+            {
+                # Pause trading a pair briefly after any exit, to avoid
+                # immediately re-entering into the same noisy conditions.
+                "method": "CooldownPeriod",
+                "stop_duration_candles": 4,
+            },
+            {
+                # If a pair stops out repeatedly in a short window, stop
+                # trading it for a longer cooldown — protects against a
+                # persistently bad regime for one specific coin.
+                "method": "StoplossGuard",
+                "lookback_period_candles": 96,   # 24h on 15m candles
+                "trade_limit": 3,
+                "stop_duration_candles": 24,
+                "only_per_pair": True,
+            },
+            {
+                # Portfolio-level circuit breaker: if overall drawdown gets
+                # too steep, pause all new entries until things stabilize.
+                "method": "MaxDrawdown",
+                "lookback_period_candles": 200,
+                "trade_limit": 10,
+                "stop_duration_candles": 48,
+                "max_allowed_drawdown": 0.15,
+            },
+        ]
+
+    # ------------------------------------------------------------------
+    # MODULE 1b: Higher-timeframe trend confirmation (informative pair)
+    # ------------------------------------------------------------------
+    def informative_pairs(self):
+        pairs = self.dp.current_whitelist()
+        return [(pair, self.informative_timeframe) for pair in pairs]
+
+    def _get_informative_indicators(self, metadata: dict) -> DataFrame:
+        """
+        Fetch the 1h dataframe and compute its trend flag.
+
+        Lookahead safety: self.dp.get_pair_dataframe() returns only CLOSED
+        1h candles during backtesting/hyperopt (freqtrade enforces this).
+        In dry-run/live, the data provider likewise only exposes completed
+        candles for the informative timeframe by the time this runs.
+        """
+        informative = self.dp.get_pair_dataframe(
+            pair=metadata["pair"], timeframe=self.informative_timeframe
+        )
+        informative["ema200_1h"] = ta.EMA(informative, timeperiod=self.EMA_SLOW_PERIOD)
+        informative["1h_bullish"] = (informative["close"] > informative["ema200_1h"]).astype(int)
+        return informative
+
+    # ------------------------------------------------------------------
+    # Indicators (populate_indicators is called once per pair, per candle
+    # batch, BEFORE entry/exit logic — this is where all TA is computed)
+    # ------------------------------------------------------------------
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        if dataframe.empty:
-            return dataframe
 
-        df = dataframe
-        typical = (df["high"] + df["low"] + df["close"]) / 3.0
-        quote_volume = df["close"] * df["volume"]
-
-        df["al_ret_1"] = df["close"].pct_change()
-        df["al_ret_4"] = df["close"].pct_change(4)
-        df["al_ret_12"] = df["close"].pct_change(12)
-        df["al_ret_32"] = df["close"].pct_change(32)
-
-        pv_64 = (typical * df["volume"]).rolling(64, min_periods=32).sum()
-        vol_64 = df["volume"].rolling(64, min_periods=32).sum()
-        df["al_vwap"] = pv_64 / vol_64.replace(0, np.nan)
-        df["al_vwap_slope"] = df["al_vwap"].pct_change(6)
-
-        df["al_value_low"] = df["close"].rolling(64, min_periods=32).quantile(0.25)
-        df["al_value_mid"] = df["close"].rolling(64, min_periods=32).median()
-        df["al_value_high"] = df["close"].rolling(64, min_periods=32).quantile(0.75)
-
-        prev_close = df["close"].shift(1)
-        true_range = pd.concat(
-            [
-                (df["high"] - df["low"]).abs(),
-                (df["high"] - prev_close).abs(),
-                (df["low"] - prev_close).abs(),
-            ],
-            axis=1,
-        ).max(axis=1)
-        df["al_atr_pct"] = true_range.rolling(48, min_periods=24).mean() / df["close"].replace(0, np.nan)
-        df["al_range_pct"] = (df["high"] - df["low"]) / df["close"].replace(0, np.nan)
-        df["al_close_pos"] = ((df["close"] - df["low"]) / (df["high"] - df["low"]).replace(0, np.nan)).clip(0.0, 1.0)
-
-        df["al_volume_mean"] = quote_volume.rolling(96, min_periods=48).mean()
-        df["al_volume_ratio"] = quote_volume / df["al_volume_mean"].replace(0, np.nan)
-        df["al_liquid"] = (df["al_volume_mean"] >= self.min_liquidity_usdt).astype(int)
-
-        df["al_high_24"] = df["high"].rolling(24, min_periods=12).max().shift(1)
-        df["al_low_24"] = df["low"].rolling(24, min_periods=12).min().shift(1)
-        df["al_high_12"] = df["high"].rolling(12, min_periods=6).max().shift(1)
-        df["al_low_12"] = df["low"].rolling(12, min_periods=6).min().shift(1)
-
-        range_median_10 = df["al_range_pct"].rolling(10, min_periods=5).median()
-        range_baseline_80 = df["al_range_pct"].rolling(80, min_periods=40).quantile(0.45)
-        df["al_compressed"] = (range_median_10 < range_baseline_80).astype(int)
-
-        down_probe = df["low"] < (df["al_value_low"] - 0.35 * df["al_atr_pct"] * df["close"])
-        df["al_recent_probe"] = down_probe.rolling(6, min_periods=1).max().astype(int)
-        df["al_reclaim"] = ((df["close"] > df["al_value_low"]) & (df["al_close_pos"] > 0.55)).astype(int)
-
-        df["al_trend_health"] = (
-            ((df["close"] > df["al_vwap"]).astype(int) * 35.0)
-            + ((df["al_vwap_slope"] > -0.002).astype(int) * 20.0)
-            + ((df["close"] > df["al_value_mid"]).astype(int) * 25.0)
-            + (df["al_ret_12"].clip(-0.03, 0.05).fillna(0.0) / 0.05 * 20.0)
-        ).clip(0.0, 100.0)
-
-        df["al_volatility_score"] = (100.0 - (df["al_atr_pct"].fillna(0.05) / self.max_atr_pct * 100.0)).clip(0.0, 100.0)
-        df["al_participation_score"] = (df["al_volume_ratio"].clip(0.0, 2.4) / 2.4 * 100.0).fillna(0.0)
-        df["al_location_score"] = (df["al_close_pos"].fillna(0.0) * 100.0).clip(0.0, 100.0)
-
-        # Five internal sleeves. Each sleeve has different behaviour so the
-        # strategy is not dependent on one fragile pattern.
-        df["al_sleeve_reclaim"] = (
-            (df["al_recent_probe"] == 1)
-            & (df["al_reclaim"] == 1)
-            & (df["al_volume_ratio"] > 0.85)
-            & (df["al_ret_4"] > -0.012)
-        ).astype(int)
-
-        df["al_sleeve_compression_release"] = (
-            (df["al_compressed"] == 1)
-            & (df["close"] > df["al_high_12"])
-            & (df["al_volume_ratio"] > 1.00)
-            & (df["al_close_pos"] > 0.58)
-        ).astype(int)
-
-        df["al_sleeve_volume_continuation"] = (
-            (df["al_ret_4"] > 0.002)
-            & (df["al_ret_12"] > -0.006)
-            & (df["al_volume_ratio"] > 1.15)
-            & (df["close"] > df["al_vwap"])
-        ).astype(int)
-
-        df["al_sleeve_value_rotation"] = (
-            (df["close"] > df["al_value_mid"])
-            & (df["close"].shift(1) <= df["al_value_mid"].shift(1))
-            & (df["al_vwap_slope"] > -0.003)
-            & (df["al_close_pos"] > 0.55)
-        ).astype(int)
-
-        df["al_sleeve_shallow_pullback"] = (
-            (df["al_ret_32"] > 0.006)
-            & (df["low"] <= df["al_vwap"] * 1.004)
-            & (df["close"] > df["al_vwap"])
-            & (df["al_close_pos"] > 0.57)
-        ).astype(int)
-
-        df["al_sleeve_count"] = (
-            df["al_sleeve_reclaim"]
-            + df["al_sleeve_compression_release"]
-            + df["al_sleeve_volume_continuation"]
-            + df["al_sleeve_value_rotation"]
-            + df["al_sleeve_shallow_pullback"]
+        # ---- MODULE 1: Trend Detection (15m + 1h) ----
+        # merge_informative_pair aligns each 15m row with the last CLOSED 1h
+        # candle at or before that timestamp (merge_asof "backward" direction
+        # under the hood) — this is the standard, non-lookahead way to bring
+        # higher-timeframe context into a lower-timeframe dataframe.
+        informative = self._get_informative_indicators(metadata)
+        dataframe = merge_informative_pair(
+            dataframe, informative, self.timeframe, self.informative_timeframe, ffill=True
         )
 
-        df["al_recent_sleeve_count"] = df["al_sleeve_count"].rolling(3, min_periods=1).max()
-        df["al_stop_level"] = df["low"].rolling(10, min_periods=4).min()
-        df["al_stop_distance"] = ((df["close"] - df["al_stop_level"]) / df["close"].replace(0, np.nan)).clip(0.002, 0.08)
-        df["al_target_distance"] = np.maximum(self.profit_take, 1.15 * df["al_stop_distance"])
-        df["al_expected_rr"] = df["al_target_distance"] / df["al_stop_distance"].replace(0, np.nan)
+        dataframe["ema_fast"] = ta.EMA(dataframe, timeperiod=self.EMA_FAST_PERIOD)
+        dataframe["ema_slow"] = ta.EMA(dataframe, timeperiod=self.EMA_SLOW_PERIOD)
 
-        df["al_quality"] = (
-            0.28 * df["al_trend_health"]
-            + 0.18 * df["al_volatility_score"]
-            + 0.22 * df["al_participation_score"]
-            + 0.17 * df["al_location_score"]
-            + 15.0 * df["al_recent_sleeve_count"].clip(0, 3)
-        ).clip(0.0, 100.0)
+        # ---- MODULE 2: Trend Strength ----
+        dataframe["adx"] = ta.ADX(dataframe, timeperiod=self.ADX_PERIOD)
 
-        df["al_market_ok"] = (
-            (df["al_liquid"] == 1)
-            & (df["al_atr_pct"] <= self.max_atr_pct)
-            & (df["al_volume_ratio"] > 0.45)
-            & (df["close"] > df["al_low_24"])
-        ).astype(int)
+        # ---- MODULE 3: Momentum ----
+        macd = ta.MACD(dataframe)  # standard 12/26/9 — deliberately not hyperopted
+        dataframe["macdhist"] = macd["macdhist"]
+        # shift(1) = previous CLOSED candle's value. Never shift(-1) (future) anywhere.
+        dataframe["macdhist_prev"] = dataframe["macdhist"].shift(1)
 
-        return df
+        # ---- MODULE 4: Volume ----
+        dataframe["obv"] = ta.OBV(dataframe)
+        dataframe["obv_slope"] = dataframe["obv"] - dataframe["obv"].shift(self.OBV_SLOPE_WINDOW)
 
+        # ---- MODULE 5: Volatility / Pump Guard ----
+        dataframe["atr"] = ta.ATR(dataframe, timeperiod=self.ATR_PERIOD)
+        dataframe["candle_range"] = (dataframe["high"] - dataframe["low"]).abs()
+        dataframe["is_pump_candle"] = (
+            dataframe["candle_range"] > (dataframe["atr"] * self.PUMP_ATR_MULTIPLIER)
+        )
+
+        # ---- MODULE 6: Extension Guard ----
+        dataframe["ext_above_ema_fast"] = (
+            (dataframe["close"] - dataframe["ema_fast"]) / dataframe["ema_fast"]
+        )
+
+        return dataframe
+
+    # ------------------------------------------------------------------
+    # Entry logic — Interface V3 requires enter_long / enter_tag columns
+    # ------------------------------------------------------------------
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        dataframe["enter_long"] = 0
-        dataframe["enter_tag"] = ""
 
-        entry = (
-            (dataframe["al_market_ok"] == 1)
-            & (dataframe["al_recent_sleeve_count"] >= 1)
-            & (dataframe["al_quality"] >= self.min_quality_to_enter)
-            & (dataframe["al_expected_rr"] >= self.min_expected_rr)
-            & (dataframe["al_stop_distance"] <= self.max_atr_pct)
-            & (dataframe["al_close_pos"] >= 0.50)
+        # Trend Detection: 15m structure + 1h regime must both agree.
+        trend_ok = (
+            (dataframe["ema_fast"] > dataframe["ema_slow"])
+            & (dataframe["close"] > dataframe["ema_fast"])
+            & (dataframe["1h_bullish"] == 1)
         )
 
-        dataframe.loc[entry, "enter_long"] = 1
-        dataframe.loc[entry, "enter_tag"] = (
-            "league q="
-            + dataframe.loc[entry, "al_quality"].round(0).astype(int).astype(str)
-            + " s="
-            + dataframe.loc[entry, "al_recent_sleeve_count"].round(0).astype(int).astype(str)
+        # Trend Strength: reject sideways/choppy conditions.
+        strength_ok = dataframe["adx"] > self.adx_threshold.value
+
+        # Momentum: trend must be accelerating, not just present.
+        momentum_ok = (
+            (dataframe["macdhist"] > 0)
+            & (dataframe["macdhist"] > dataframe["macdhist_prev"])
         )
+
+        # Volume: buying pressure must be real.
+        volume_ok = dataframe["obv_slope"] > 0
+
+        # Guards: don't chase parabolic candles or already-extended price.
+        not_extended = dataframe["ext_above_ema_fast"] <= self.MAX_EXTENSION_ABOVE_EMA
+        not_pump = ~dataframe["is_pump_candle"]
+
+        entry_condition = (
+            trend_ok
+            & strength_ok
+            & momentum_ok
+            & volume_ok
+            & not_extended
+            & not_pump
+            & (dataframe["volume"] > 0)
+        )
+
+        dataframe.loc[entry_condition, ["enter_long", "enter_tag"]] = (1, "trend_momentum_entry")
+
         return dataframe
 
+    # ------------------------------------------------------------------
+    # Exit logic — multi-condition, never a single indicator triggers exit
+    # ------------------------------------------------------------------
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        dataframe["exit_long"] = 0
-        dataframe["exit_tag"] = ""
 
-        stop_break = dataframe["close"] < dataframe["al_stop_level"]
-        target_reached = dataframe["close"] >= dataframe["close"].shift(1) * (1.0 + self.profit_take)
-        quality_failure = (dataframe["al_quality"] < 45.0) & (dataframe["close"] < dataframe["al_value_mid"])
-        failed_breakout = (dataframe["close"] < dataframe["al_high_12"]) & (dataframe["al_close_pos"] < 0.35)
-        heavy_down_close = (dataframe["al_range_pct"] > 1.7 * dataframe["al_atr_pct"]) & (dataframe["al_close_pos"] < 0.30)
+        # Structure break: the core trend definition has flipped.
+        structure_break = dataframe["ema_fast"] < dataframe["ema_slow"]
 
-        exit_signal = stop_break | target_reached | quality_failure | failed_breakout | heavy_down_close
-        dataframe.loc[exit_signal, "exit_long"] = 1
-        dataframe.loc[stop_break, "exit_tag"] = "stop_break"
-        dataframe.loc[target_reached, "exit_tag"] = "fast_profit_take"
-        dataframe.loc[quality_failure, "exit_tag"] = "quality_failure"
-        dataframe.loc[failed_breakout, "exit_tag"] = "failed_breakout"
-        dataframe.loc[heavy_down_close, "exit_tag"] = "heavy_down_close"
+        # Independent confirmation #1: trend has lost strength.
+        strength_collapse = dataframe["adx"] < (self.adx_threshold.value * 0.7)
+
+        # Independent confirmation #2: momentum is fading while price is weak.
+        momentum_failure = dataframe["macdhist"] < dataframe["macdhist_prev"]
+
+        # Require the structure break AND at least one independent
+        # confirmation — avoids exiting on one noisy signal alone.
+        exit_condition = structure_break & (strength_collapse | momentum_failure)
+
+        dataframe.loc[exit_condition, ["exit_long", "exit_tag"]] = (1, "trend_weakening_exit")
+
         return dataframe
 
-    def custom_stake_amount(
+    # ------------------------------------------------------------------
+    # MODULE 7: Risk Management — ATR-based stop + staged trailing lock-in
+    # ------------------------------------------------------------------
+    def custom_stoploss(
         self,
         pair: str,
+        trade: Trade,
         current_time: datetime,
         current_rate: float,
-        proposed_stake: float,
-        min_stake: Optional[float],
-        max_stake: float,
-        leverage: float,
-        entry_tag: Optional[str],
-        side: str,
-        **kwargs: Any,
+        current_profit: float,
+        **kwargs,
     ) -> float:
-        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        """
+        Lookahead safety: get_analyzed_dataframe() returns the dataframe as
+        of the last CLOSED candle only — this is guaranteed by freqtrade's
+        dataprovider in both backtesting and live/dry-run.
+        """
+        dataframe, _ = self.dp.get_analyzed_dataframe(pair=pair, timeframe=self.timeframe)
         if dataframe is None or dataframe.empty:
-            return min(proposed_stake, max_stake)
+            return self.stoploss
 
-        last = dataframe.iloc[-1]
-        stop_distance = max(float(last.get("al_stop_distance", 0.02)), 0.003)
-        quality = float(last.get("al_quality", self.min_quality_to_enter))
-        quality_multiplier = min(1.25, max(0.70, quality / 80.0))
+        last_candle = dataframe.iloc[-1]
+        atr = last_candle.get("atr", None)
 
-        risk_sized = max_stake * self.wallet_risk_per_trade / stop_distance
-        exposure_cap = max_stake * self.max_wallet_share_per_trade
-        stake = min(proposed_stake * quality_multiplier, risk_sized, exposure_cap, max_stake)
+        if atr is None or atr <= 0 or trade.open_rate <= 0:
+            initial_stop = self.stoploss
+        else:
+            atr_stop_distance = (self.atr_stop_multiplier.value * atr) / trade.open_rate
+            initial_stop = -abs(atr_stop_distance)
 
-        if min_stake is not None:
-            stake = max(stake, min_stake)
-        return float(max(0.0, stake))
+        # Staged profit lock-in: as profit grows, tighten the stop so gains
+        # are protected without capping upside on a still-strong trend.
+        if current_profit >= self.TRAIL_TRIGGER_3:
+            return max(initial_stop, -(current_profit * 0.35))
+        elif current_profit >= self.TRAIL_TRIGGER_2:
+            return max(initial_stop, -(current_profit * 0.55))
+        elif current_profit >= self.TRAIL_TRIGGER_1:
+            return max(initial_stop, -(current_profit * 0.80))
 
-    def confirm_trade_entry(
-        self,
-        pair: str,
-        order_type: str,
-        amount: float,
-        rate: float,
-        time_in_force: str,
-        current_time: datetime,
-        entry_tag: Optional[str],
-        side: str,
-        **kwargs: Any,
-    ) -> bool:
-        if side != "long":
-            return False
+        return initial_stop
 
-        open_longs = [trade for trade in Trade.get_open_trades() if not trade.is_short]
-        if len(open_longs) >= self.max_open_trades:
-            return False
-
-        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
-        if dataframe is None or dataframe.empty:
-            return False
-
-        last = dataframe.iloc[-1]
-        return bool(
-            last.get("al_market_ok", 0) == 1
-            and last.get("al_quality", 0.0) >= self.min_quality_to_enter
-            and last.get("al_recent_sleeve_count", 0) >= 1
-            and last.get("al_stop_distance", 1.0) <= self.max_atr_pct
-        )
-
+    # ------------------------------------------------------------------
+    # Safety-net exit for sharp reversals mid-candle
+    # ------------------------------------------------------------------
     def custom_exit(
         self,
         pair: str,
@@ -328,59 +342,19 @@ class AdaptiveLeagueTop3Spot15m(IStrategy):
         current_time: datetime,
         current_rate: float,
         current_profit: float,
-        **kwargs: Any,
+        **kwargs,
     ) -> Optional[str]:
-        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+
+        dataframe, _ = self.dp.get_analyzed_dataframe(pair=pair, timeframe=self.timeframe)
         if dataframe is None or dataframe.empty:
             return None
 
-        last = dataframe.iloc[-1]
-        held_candles = int((current_time - trade.open_date_utc).total_seconds() // (15 * 60))
-        stop_distance = max(float(last.get("al_stop_distance", 0.02)), 0.003)
+        last_candle = dataframe.iloc[-1]
 
-        if current_profit >= self.profit_take:
-            return "profit_take"
-        if current_profit <= self.emergency_loss:
-            return "emergency_loss"
-        if current_profit <= self.soft_loss and float(last.get("al_quality", 100.0)) < 55.0:
-            return "soft_loss_quality_decay"
-        if current_rate < float(last.get("al_stop_level", 0.0)):
-            return "structure_stop"
-        if held_candles >= self.max_trade_candles:
-            return "time_exit"
-        if current_profit > 0.004 and current_profit >= 0.75 * stop_distance and float(last.get("al_close_pos", 1.0)) < 0.40:
-            return "protect_small_profit"
+        # If a large gain has built up and the core trend structure has
+        # already flipped, exit defensively rather than wait for the
+        # next populate_exit_trend evaluation.
+        if current_profit > 0.10 and last_candle["ema_fast"] < last_candle["ema_slow"]:
+            return "protect_large_gain"
+
         return None
-
-    def leverage(
-        self,
-        pair: str,
-        current_time: datetime,
-        current_rate: float,
-        proposed_leverage: float,
-        max_leverage: float,
-        entry_tag: Optional[str],
-        side: str,
-        **kwargs: Any,
-    ) -> float:
-        return 1.0
-
-    @property
-    def protections(self) -> List[Dict[str, Any]]:
-        return [
-            {"method": "CooldownPeriod", "stop_duration_candles": 2},
-            {
-                "method": "StoplossGuard",
-                "lookback_period_candles": 48,
-                "trade_limit": 4,
-                "stop_duration_candles": 12,
-                "only_per_pair": False,
-            },
-            {
-                "method": "MaxDrawdown",
-                "lookback_period_candles": 96,
-                "trade_limit": 10,
-                "stop_duration_candles": 16,
-                "max_allowed_drawdown": 0.10,
-            },
-        ]
